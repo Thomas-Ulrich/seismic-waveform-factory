@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+import logging
 import os
 import random
 from copy import deepcopy
@@ -31,8 +32,12 @@ from seismic_waveform_factory.waveform.retrieve import (
     filter_channels_by_availability,
     get_station_data,
     initialize_client,
+    print_station_summary,
+    retrieval_progress,
     retrieve_waveforms,
 )
+
+logger = logging.getLogger(__name__)
 
 np.random.seed(42)
 random.seed(42)
@@ -96,7 +101,7 @@ def generate_geopanda_dataframe(df_stations, event, fault_info=None, projection=
     if projection and fault_info:
         tree = spatial.KDTree(fault_info["fault_slip_coords"] / 1e3)
     elif projection:
-        print("Using hypocenter to compute distance in km")
+        logger.debug("Using hypocenter to compute distance in km")
         x1, y1 = transformer.transform(event["lon"], event["lat"])
         hypo_coords = np.array([x1, y1, -event["hypo_depth_in_km"]]) / 1e3
     else:
@@ -148,7 +153,7 @@ def select_stations_maximizing_distance(
 ):
     """Select stations maximizing distance diversity until reaching nstations."""
     if selected_stations.empty:
-        print("selected_stations is empty; selecting one station at random.")
+        logger.debug("selected_stations is empty; selecting one station at random.")
         selected_stations = available_stations.sample(1)
         available_stations = available_stations.drop(selected_stations.index)
 
@@ -170,8 +175,8 @@ def select_stations_maximizing_distance(
         available_stations = available_stations.drop(furthest_idx)
 
     if available_stations.empty and len(selected_stations) < nstations:
-        print("GeoDataFrame is empty;")
-        print(f"{nstations - len(selected_stations)} stations missing.")
+        logger.debug("GeoDataFrame is empty;")
+        logger.debug(f"{nstations - len(selected_stations)} stations missing.")
 
     return selected_stations.sort_index(), available_stations.sort_index()
 
@@ -283,7 +288,7 @@ def load_or_create_inventory(
         inventory = read_inventory(fn_inventory)
     else:
         if channel != "*":
-            print(f"filtering channels, channel = {channel}")
+            logger.debug(f"filtering channels, channel = {channel}")
         starttime = event["onset"] - t_before
         endtime = event["onset"] + t_after
         kargs = {}
@@ -297,13 +302,13 @@ def load_or_create_inventory(
             kargs["longitude"] = event["lon"]
             if r1 >= 30:
                 kargs["network"] = "IU,II,GE,G"
-                print(
+                logger.debug(
                     f"Warning: using only networks {kargs['network']} for teleseismic"
                 )
 
         if client_name in ["NCEDC"]:
             level = "station"
-            print(
+            logger.debug(
                 f"{client_name} won't return channel information for multiple station\
             using level = {level}"
             )
@@ -317,12 +322,12 @@ def load_or_create_inventory(
         if "includeavailability" in client.services.get("station", {}):
             kargs["includeavailability"] = True
 
-        print("running client.get_stations with:")
-        print(kargs)
+        logger.debug("running client.get_stations with:")
+        logger.debug(kargs)
         inventory = client.get_stations(
             **kargs,
         )
-        print("done running client.get_stations")
+        logger.debug("done running client.get_stations")
 
         if level == "channel":
             inventory = filter_channels_by_availability(inventory, starttime, endtime)
@@ -373,7 +378,7 @@ def select_stations(
             is_teleseismic = config_scale["global"]
     else:
         is_teleseismic = station_kind == "global"
-    print(f"station_kind: {station_kind}, is_teleseismic {is_teleseismic}")
+    logger.debug(f"station_kind: {station_kind}, is_teleseismic {is_teleseismic}")
 
     key = "global" if is_teleseismic else "regional"
 
@@ -429,10 +434,10 @@ def select_stations(
                 db = instaseis.open_db(db_name)
                 signal_length = max(signal_length, db.info.length)
         except (ImportError, ModuleNotFoundError) as e:
-            print(f"instaseis not available: {e}")
+            logger.debug(f"instaseis not available: {e}")
             signal_length = 3600.0
         except (OSError, IOError, ValueError) as e:
-            print(f"Could not open Instaseis DB: {e}")
+            logger.debug(f"Could not open Instaseis DB: {e}")
             signal_length = 3600.0
 
         spatial_range["radius"] = [30.0, 90.0]
@@ -474,10 +479,12 @@ def select_stations(
         new_inventory = Inventory(networks=filtered_networks, source=inventory.source)
         all_stations = new_inventory.get_contents()["stations"]
         if len(all_stations) > (number_stations):
-            print("remove AM network")
+            logger.debug("remove AM network")
             inventory = new_inventory
         else:
-            print("did not remove AM network, else too no enough stations remaining")
+            logger.debug(
+                "did not remove AM network, else too no enough stations remaining"
+            )
 
         station_df = generate_station_df(inventory)
 
@@ -489,8 +496,8 @@ def select_stations(
     available_stations = generate_geopanda_dataframe(
         station_df, event, fault_info, projection
     )
-    print("available_stations:")
-    print(available_stations)
+    logger.debug("available_stations:")
+    logger.debug(available_stations)
 
     if projection:
         # 60 closest stations are written for seissol output
@@ -510,7 +517,7 @@ def select_stations(
             with open(fname, "w") as fid:
                 for i in range(k):
                     fid.write(f"{x1[i]} {y1[i]} 0\n")
-            print(f"done writing {fname}")
+            logger.debug(f"done writing {fname}")
 
         available_stations = available_stations[
             available_stations["distance_km"] >= 0
@@ -525,25 +532,28 @@ def select_stations(
         )
         other_available_stations = available_stations[~mask]
         available_stations = available_stations[mask]
-        print(f"available ({number_stations + 10} closest, that is up to {dmax} km):")
+        logger.debug(
+            f"available ({number_stations + 10} closest, that is up to {dmax} km):"
+        )
     else:
         other_available_stations = gpd.GeoDataFrame()
-        print("available (no restrictions):")
+        logger.debug("available (no restrictions):")
 
     if azimuthal:
         available_stations = add_distance_backazimuth_to_df(available_stations, event)
         available_stations = available_stations.drop(columns=["geometry"])
 
-    print(available_stations)
+    logger.debug(available_stations)
     # required if not enough stations in the inventory
     number_stations = min(number_stations, len(available_stations))
     # initialize empty df
     selected_stations = pd.DataFrame(columns=available_stations.columns)
 
+    station_failures = {}
     iteration = 0
     while len(selected_stations) < number_stations:
         iteration += 1
-        print(f"iteration {iteration}")
+        logger.debug(f"iteration {iteration}")
         if iteration > 30:
             raise ("reaching iteration 30, probably something went wrong")
 
@@ -551,18 +561,20 @@ def select_stations(
 
         # If we have "closest_stations" constraint, ensure it's at least number_stations
         if closest_stations and number_stations < closest_stations:
-            print("closest_stations <= number_stations")
+            logger.debug("closest_stations <= number_stations")
             closest_stations = number_stations
 
         # 1 Select new candidate stations
         if len(selected_stations) < closest_stations:
-            print("selecting nearest stations")
+            logger.debug("selecting nearest stations")
             selected_stations, available_stations = select_closest_stations(
                 available_stations, selected_stations, closest_stations
             )
 
         elif azimuthal:
-            print("selecting stations aiming for azimuthal and distance coverage")
+            logger.debug(
+                "selecting stations aiming for azimuthal and distance coverage"
+            )
             (
                 selected_stations,
                 available_stations,
@@ -570,7 +582,7 @@ def select_stations(
                 available_stations, selected_stations, number_stations
             )
         else:
-            print("selecting stations maximizing distance")
+            logger.debug("selecting stations maximizing distance")
             selected_stations, available_stations = select_stations_maximizing_distance(
                 available_stations, selected_stations, number_stations
             )
@@ -579,7 +591,7 @@ def select_stations(
         new_rows = selected_stations[
             ~selected_stations["code"].isin(previous_selected["code"])
         ]
-        print("Added stations:\n", new_rows)
+        logger.debug("Added stations:\n%s", new_rows)
 
         # 3 Retrieve data
         net_sta_dict = compute_dict_network_station(new_rows)
@@ -588,20 +600,23 @@ def select_stations(
         ]
 
         responses = Inventory()
-        for network, stations in net_sta_dict.items():
-            responses.extend(
-                get_station_data(
-                    client,
-                    network,
-                    stations,
-                    channel,
-                    "response",
-                    starttime,
-                    endtime,
-                    path_observations,
-                    fallback_to_individual=True,
+        with retrieval_progress(
+            lambda: f"Fetching response metadata for {len(network_station)} stations"
+        ):
+            for network, stations in net_sta_dict.items():
+                responses.extend(
+                    get_station_data(
+                        client,
+                        network,
+                        stations,
+                        channel,
+                        "response",
+                        starttime,
+                        endtime,
+                        path_observations,
+                        fallback_to_individual=True,
+                    )
                 )
-            )
 
         retrieved_waveforms = retrieve_waveforms(
             network_station,
@@ -618,6 +633,7 @@ def select_stations(
             client=client,
             response_inventory=responses,
             bulk=True,
+            station_failures=station_failures,
         )
 
         retrieved_codes = list(retrieved_waveforms.keys())
@@ -629,7 +645,7 @@ def select_stations(
         selected_stations = pd.concat(
             [previous_selected, retrieved_rows], ignore_index=True
         )
-        print("Current selected stations:\n", selected_stations)
+        logger.debug("Current selected stations:\n%s", selected_stations)
 
         # 5 If we run out of available stations, merge with "other" pool
         remaining_needed = number_stations - len(selected_stations)
@@ -637,7 +653,7 @@ def select_stations(
             not other_available_stations.empty
             and len(available_stations) < remaining_needed
         ):
-            print("Adding other available stations")
+            logger.debug("Adding other available stations")
             available_stations = gpd.GeoDataFrame(
                 pd.concat(
                     [available_stations, other_available_stations], ignore_index=True
@@ -652,8 +668,8 @@ def select_stations(
 
         # 7 top if enough stations are selected
         if len(selected_stations) >= number_stations:
-            print("Done selecting stations")
-            print(selected_stations)
+            logger.debug("Done selecting stations")
+            logger.debug(selected_stations)
             break
 
     # Waveform cache hits bypass metadata retrieval. Ensure responses are
@@ -691,23 +707,29 @@ def select_stations(
         if is_teleseismic == global_sta:
             if len(wf_plot["stations"]) == 0:
                 wf_plot["stations"] = list(selected_stations["code"])
-                print(
+                logger.debug(
                     f"updating stations in waveform_plots{i_plot} ({wf_plot['type']})"
                 )
                 need_update = True
             else:
-                print(
+                logger.debug(
                     (
                         f"not updating stations in waveform_plots{i_plot}, because ",
                         f"the station field is already filled: ({wf_plot['stations']})",
                     )
                 )
-                print("please manually add:")
+                logger.debug("please manually add:")
                 station_codes = ", ".join(selected_stations["code"])
-                print(f"stations = [{station_codes}]")
+                logger.debug(f"stations = [{station_codes}]")
 
     if need_update:
         yaml_dump(cfg.config, config_file)
+
+    print_station_summary(
+        selected_stations["code"],
+        station_failures,
+        heading=f"{station_kind.capitalize()} station selection",
+    )
 
 
 def main(args):

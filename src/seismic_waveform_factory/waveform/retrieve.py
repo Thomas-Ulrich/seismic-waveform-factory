@@ -1,8 +1,12 @@
 import glob
 import gzip
+import logging
 import os
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import contextmanager
 from functools import partial
+from threading import Event, Thread
+from time import monotonic
 
 import numpy as np
 from lxml.etree import XMLSyntaxError
@@ -12,6 +16,9 @@ from obspy.clients.fdsn.header import FDSNException, FDSNNoDataException
 from obspy.core.inventory import Inventory
 from obspy.core.util.obspy_types import ObsPyException
 from requests.exceptions import ConnectionError
+
+
+logger = logging.getLogger(__name__)
 
 
 def initialize_client(client_name):
@@ -27,7 +34,7 @@ def initialize_client(client_name):
             else:
                 return Client(client_name)
         except exceptions_to_catch as e:
-            print(f"Error initializing client: {e.__class__.__name__}")
+            logger.debug(f"Error initializing client: {e.__class__.__name__}")
             if retry_count == max_retries - 1:
                 raise Exception(
                     f"Max retry count reached while initializing client: {e}"
@@ -40,11 +47,11 @@ def load_cached_station_data(network, stations, level, path_observations):
     for station in stations:
         cache_file = os.path.join(path_observations, f"{network}_{station}_{level}.xml")
         if os.path.exists(cache_file):
-            print(f"Loading cached data for {network}.{station}")
+            logger.debug(f"Loading cached data for {network}.{station}")
             station_inv = read_inventory(cache_file)
             inv.extend(station_inv)
         else:
-            print(f"No cached data found for {network}.{station}")
+            logger.debug(f"No cached data found for {network}.{station}")
             stations_not_cached.append(station)
     return inv, stations_not_cached
 
@@ -59,7 +66,7 @@ def save_station_data(inventory, level, path_observations):
                 path_observations, f"{net.code}_{sta.code}_{level}.xml"
             )
             station_inv.write(station_cache_file, format="STATIONXML")
-            print(f"Saved station data {net.code}.{sta.code}")
+            logger.debug(f"Saved station data {net.code}.{sta.code}")
 
 
 def filter_channels_by_availability(inventory, starttime, endtime):
@@ -96,7 +103,9 @@ def filter_channels_by_availability(inventory, starttime, endtime):
         for station in network:
             filtered_channels = []
             if len(station) == 0:
-                print(f"no channel information for {network.code}.{station.code}")
+                logger.debug(
+                    f"no channel information for {network.code}.{station.code}"
+                )
                 filtered_stations.append(station)
                 continue
 
@@ -131,14 +140,14 @@ def filter_channels_by_availability(inventory, starttime, endtime):
     filtered_inventory.networks = filtered_networks
 
     if code_station_removed:
-        print(
+        logger.debug(
             f"removed {len(code_station_removed)} stations based on data availability"
         )
-        print(code_station_removed)
+        logger.debug(code_station_removed)
     else:
         station_count_ini = sum(len(network.stations) for network in inventory)
         if station_count_ini > 1:
-            print("no station removed based on data availability")
+            logger.debug("no station removed based on data availability")
 
     return filtered_inventory
 
@@ -193,7 +202,7 @@ def get_station_data(
                 kargs["includeavailability"] = True
             try:
                 if retry_count == 0:
-                    print(f"Getting {level}s for {retry_message}...")
+                    logger.debug(f"Getting {level}s for {retry_message}...")
 
                 inventory = client_or_clientname.get_stations(
                     network=network,
@@ -209,15 +218,17 @@ def get_station_data(
                 save_station_data(inventory, level, path_observations)
                 break
             except FDSNNoDataException:
-                print(f"No {level} metadata for {retry_message}")
+                logger.debug(f"No {level} metadata for {retry_message}")
                 break
             except exceptions_to_catch as e:
                 if retry_count == max_retries - 1:
-                    print(f"Max retry count reached for {retry_message}. Skipping.")
-                    print(f"Failed getting {level} for {retry_message}")
-                    print(f"Error: {e.__class__.__name__}")
+                    logger.debug(
+                        f"Max retry count reached for {retry_message}. Skipping."
+                    )
+                    logger.debug(f"Failed getting {level} for {retry_message}")
+                    logger.debug(f"Error: {e.__class__.__name__}")
                 else:
-                    print(
+                    logger.debug(
                         f"Error occurred in get_station for {retry_message}:"
                         f" {e.__class__.__name__}"
                     )
@@ -245,45 +256,24 @@ def get_station_data(
     return inv
 
 
-def get_waveforms(client, network, station, selected_band, t1, t2):
-    max_retries = 1
-    exceptions_to_catch = (
-        FDSNException,
-        FDSNNoDataException,
-        XMLSyntaxError,
-        gzip.BadGzipFile,
-        ConnectionError,
-    )
-    st_obs0 = False
-
-    for retry_count in range(max_retries):
-        try:
-            st_obs0 = client.get_waveforms(
-                network=network,
-                station=station,
-                location="00,",
-                channel=f"{selected_band}",
-                starttime=t1,
-                endtime=t2,
-            )
-            if not st_obs0:
-                print(f"Got empty stream for {network} {station}")
-            break
-        except exceptions_to_catch as e:
-            if retry_count == max_retries - 1:
-                print(f"Max retry count reached for {station}. Skipping.")
-                print(f"Error: {e.__class__.__name__}")
-            else:
-                print(
-                    f"Error occurred in get_waveforms for {station}: "
-                    f"{e.__class__.__name__}"
-                )
-            continue
-
-    if not st_obs0:
-        print(f"No waveform available for {network}.{station}")
-
-    return st_obs0
+def get_waveforms(client, network, station, selected_band, t1, t2, *, failures=None):
+    code = f"{network}.{station}"
+    try:
+        return client.get_waveforms(
+            network=network,
+            station=station,
+            location="00,",
+            channel=selected_band,
+            starttime=t1,
+            endtime=t2,
+        )
+    except FDSNNoDataException:
+        return False
+    except (FDSNException, XMLSyntaxError, gzip.BadGzipFile, ConnectionError) as error:
+        if failures is not None:
+            failures[code] = f"waveform request failed ({type(error).__name__})"
+        logger.debug("Waveform request failed for %s", code, exc_info=True)
+        return False
 
 
 def get_pre_filt(is_regional, fs):
@@ -374,7 +364,7 @@ def _download_waveform_batches(client, codes, channel, starttime, endtime):
             ConnectionError,
             NotImplementedError,
         ) as error:
-            print(
+            logger.debug(
                 f"Bulk waveform request failed ({type(error).__name__}); "
                 "trying stations individually."
             )
@@ -404,7 +394,10 @@ def _retrieve_waveforms(
     client=None,
     response_inventory=None,
     raw_waveforms=None,
+    failures=None,
 ):
+    if failures is None:
+        failures = {}
     level = "response"
 
     os.makedirs(path_observations, exist_ok=True)
@@ -434,12 +427,12 @@ def _retrieve_waveforms(
             if matching_files:
                 fullfname = matching_files[0]
                 if not sac_file_needed:
-                    print(f"reading the data from {fullfname}")
+                    logger.debug(f"reading the data from {fullfname}")
                     code = f"{network}.{station}"
                     retrieved_waveforms[code] = read(fullfname)
                     stations.remove(station)
                 else:
-                    print(
+                    logger.debug(
                         f"{fullfname} found, but we will redownload the data because "
                         "the sac file is needed (and we need raw data, not instrumented"
                         "  corrected)"
@@ -468,15 +461,16 @@ def _retrieve_waveforms(
                 inventory.extend(
                     response_inventory.select(network=network, station=station)
                 )
-        if len(inventory) == 0:
-            print(f"could not get {level} for {network}")
-            continue
+        response_codes = {sta.code for net in inventory for sta in net}
+        for station in stations:
+            if station not in response_codes:
+                failures[f"{network}.{station}"] = "no usable response metadata"
 
         for station in [sta for net in inventory for sta in net]:
             code = f"{network}.{station.code}"
-            print(f"requesting waveform data for {network}.{station.code}")
+            logger.debug(f"requesting waveform data for {network}.{station.code}")
             channels = [channel.code for channel in station]
-            print("available channels", channels)
+            logger.debug("Available channels for %s: %s", code, channels)
             kargs = {
                 "client": client,
                 "network": network,
@@ -485,28 +479,26 @@ def _retrieve_waveforms(
                 "t1": t1,
                 "t2": t2,
             }
-            print(kargs)
+            logger.debug(kargs)
             # Get waveforms for all channels
             st_obs0 = None if raw_waveforms is None else raw_waveforms.get(code)
             if st_obs0 is None:
-                st_obs0 = get_waveforms(**kargs)
+                st_obs0 = get_waveforms(**kargs, failures=failures)
             if not st_obs0:
+                failures.setdefault(code, "no waveform data in the requested window")
                 continue
 
             # Dynamically select a band with actual data
             selected_band = select_band_with_data(st_obs0, channels, is_regional)
             if not selected_band:
-                print(f"No valid waveform data at station {station.code}")
+                failures[code] = "no supported channel band with waveform data"
                 continue
 
             # Filter the stream for the selected band
             st_obs0 = st_obs0.select(channel=f"{selected_band}*")
             saturated = find_saturated_channels(st_obs0)
             if saturated:
-                print(
-                    f"Rejecting station {code}: suspected saturation in "
-                    + ", ".join(saturated)
-                )
+                failures[code] = f"suspected saturation in {', '.join(saturated)}"
                 continue
             if output_format == "sac":
                 # Save as SAC without response removal
@@ -548,26 +540,13 @@ def _retrieve_waveforms(
                     taper_fraction=0.05,
                     inventory=inventory,
                 )
-            # except (ValueError, ObsPyException) as e:
-            except ObsPyException as e:
-                # obspy.core.util.obspy_types.ObsPyException:
-                # Can not use evalresp on response with no response stages.
-                print(
-                    f"Error in st_obs0.remove_response at station {code}:"
-                    f" {e.__class__.__name__}"
-                )
+            except (ObsPyException, ValueError) as error:
+                failures[code] = f"response removal failed: {error}"
                 continue
             try:
                 st_obs0.rotate(method="->ZNE", inventory=inventory)
-            except ValueError as e:
-                # get rid of this rare error:
-                # raise ValueError("The given directions are not linearly independent, "
-                # ValueError: The given directions are not linearly independent,
-                # at least within numerical precision. Determinant of the base change
-                # matrix: 0
-                print(
-                    f"Error in st_obs0.rotate at station {code}: {e.__class__.__name__}"
-                )
+            except ValueError as error:
+                failures[code] = f"rotation failed: {error}"
                 continue
 
             write_mseed_files(
@@ -603,7 +582,7 @@ def write_mseed_files(st_obs0, code, selected_band, kind_vd, t1, path_observatio
         if "mseed" in trace.stats:
             trace.stats.mseed.pop("encoding", None)
     st_obs0.write(fullfname, format="MSEED")
-    print(f"done writing {fullfname}")
+    logger.debug(f"done writing {fullfname}")
 
 
 def write_sac_files(st_obs0, inventory, path_observations):
@@ -668,7 +647,7 @@ def write_sac_files(st_obs0, inventory, path_observations):
         )
         fullfname_pz = os.path.join(path_observations, pz_fname)
         inv_channel.write(fullfname_pz, format="SACPZ")
-        print(f"done writing {fullfname_pz}")
+        logger.debug(f"done writing {fullfname_pz}")
 
 
 def retrieve_waveforms_preprocessed(
@@ -723,6 +702,7 @@ def handle_station(
     client=None,
     response_inventory=None,
     raw_waveforms=None,
+    failures=None,
 ):
     """Handle a single station: read preprocessed or retrieve raw waveforms."""
     network, station = code.split(".")
@@ -754,12 +734,46 @@ def handle_station(
         client=client,
         response_inventory=response_inventory,
         raw_waveforms=raw_waveforms,
+        failures=failures,
     )
     if code in retrieved_waveforms_tmp:
         return code, retrieved_waveforms_tmp[code]
 
     # If nothing is retrieved, return None
     return code, None
+
+
+@contextmanager
+def retrieval_progress(message, *, interval=30):
+    """Report that a retrieval stage is still active, even during a blocking request."""
+    started = monotonic()
+    stop = Event()
+
+    def heartbeat():
+        while not stop.wait(interval):
+            elapsed = int(monotonic() - started)
+            print(f"{message()} ({elapsed}s elapsed)", flush=True)
+
+    print(message(), flush=True)
+    reporter = Thread(target=heartbeat, daemon=True)
+    reporter.start()
+    try:
+        yield
+    finally:
+        stop.set()
+        reporter.join()
+
+
+def print_station_summary(retrieved, failures, *, heading="Waveform retrieval"):
+    retrieved = set(retrieved)
+    rejected = {
+        code: reason for code, reason in failures.items() if code not in retrieved
+    }
+    print(f"{heading}: {len(retrieved)} retrieved, {len(rejected)} not retrieved")
+    if retrieved:
+        print(f"  Retrieved: {', '.join(sorted(retrieved))}")
+    for code, reason in sorted(rejected.items()):
+        print(f"  {code}: {reason}")
 
 
 def retrieve_waveforms(
@@ -778,72 +792,95 @@ def retrieve_waveforms(
     client=None,
     response_inventory=None,
     bulk=False,
+    station_failures=None,
 ):
-    """Retrieve waveforms, optionally batching uncached MiniSEED downloads."""
+    """Retrieve waveforms. Pass station_failures to collect results
+    without a summary."""
     retrieved_waveforms = {}
+    failures = {}
+    station_codes = list(dict.fromkeys(station_codes))
     assert output_format in ["sac", "mseed"]
-    raw_waveforms = None
-    if (
-        bulk
-        and output_format == "mseed"
-        and response_inventory is not None
-        and callable(getattr(client, "get_waveforms_bulk", None))
+    completed = 0
+    phase = "Retrieving and processing waveforms"
+    with retrieval_progress(
+        lambda: f"{phase}: {completed}/{len(station_codes)} stations finished"
     ):
-        station_codes = list(dict.fromkeys(station_codes))
-        with_responses = {
-            f"{net.code}.{sta.code}" for net in response_inventory for sta in net
-        }
-        preprocessed = processed_data.get("station_files", {})
-        pending = [
-            code
-            for code in station_codes
-            if code in with_responses
-            and code not in preprocessed
-            and not _cached_mseed_files(code, kind_vd, starttime, path_observations)
-        ]
-        raw_waveforms = _download_waveform_batches(
-            client, pending, channel, starttime, endtime
-        )
-    # Predefine arguments using partial
-    handle_station_partial = partial(
-        handle_station,
-        client_name=client_name,
-        kind_vd=kind_vd,
-        path_observations=path_observations,
-        starttime=starttime,
-        endtime=endtime,
-        processed_data=processed_data,
-        output_format=output_format,
-        channel=channel,
-        is_regional=is_regional,
-        client=client,
-        response_inventory=response_inventory,
-        raw_waveforms=raw_waveforms,
-    )
-
-    if parallel:
-        # Use ThreadPoolExecutor for parallel processing
-        with ThreadPoolExecutor(max_workers=10) as executor:
-            # Submit tasks for all stations
-            futures = {
-                executor.submit(handle_station_partial, code): code
-                for code in dict.fromkeys(station_codes)
+        raw_waveforms = None
+        if (
+            bulk
+            and output_format == "mseed"
+            and response_inventory is not None
+            and callable(getattr(client, "get_waveforms_bulk", None))
+        ):
+            with_responses = {
+                f"{net.code}.{sta.code}" for net in response_inventory for sta in net
             }
+            preprocessed = processed_data.get("station_files", {})
+            pending = [
+                code
+                for code in station_codes
+                if code in with_responses
+                and code not in preprocessed
+                and not _cached_mseed_files(code, kind_vd, starttime, path_observations)
+            ]
+            if pending:
+                phase = f"Downloading bulk waveforms for {len(pending)} stations"
+                raw_waveforms = _download_waveform_batches(
+                    client, pending, channel, starttime, endtime
+                )
+                phase = "Processing waveforms"
+        # Predefine arguments using partial
+        handle_station_partial = partial(
+            handle_station,
+            client_name=client_name,
+            kind_vd=kind_vd,
+            path_observations=path_observations,
+            starttime=starttime,
+            endtime=endtime,
+            processed_data=processed_data,
+            output_format=output_format,
+            channel=channel,
+            is_regional=is_regional,
+            client=client,
+            response_inventory=response_inventory,
+            raw_waveforms=raw_waveforms,
+            failures=failures,
+        )
 
-            # Collect results as tasks complete
-            for future in as_completed(futures):
-                code = futures[future]
-                try:
-                    station_code, waveform = future.result()
-                    if waveform:
-                        retrieved_waveforms[station_code] = waveform
-                except Exception as e:
-                    print(f"Error handling {code}: {e}")
+        if parallel:
+            # Use ThreadPoolExecutor for parallel processing
+            with ThreadPoolExecutor(max_workers=10) as executor:
+                # Submit tasks for all stations
+                futures = {
+                    executor.submit(handle_station_partial, code): code
+                    for code in station_codes
+                }
 
+                # Collect results as tasks complete
+                for future in as_completed(futures):
+                    code = futures[future]
+                    try:
+                        station_code, waveform = future.result()
+                        if waveform:
+                            retrieved_waveforms[station_code] = waveform
+                    except Exception as e:
+                        failures[code] = f"{type(e).__name__}: {e}"
+                        logger.debug("Error handling %s", code, exc_info=True)
+                    finally:
+                        completed += 1
+
+        else:
+            for code in station_codes:
+                station_code, waveform = handle_station_partial(code)
+                completed += 1
+                if waveform:
+                    retrieved_waveforms[station_code] = waveform
+
+    for code in station_codes:
+        if code not in retrieved_waveforms:
+            failures.setdefault(code, "no usable waveform")
+    if station_failures is None:
+        print_station_summary(retrieved_waveforms, failures)
     else:
-        for code in station_codes:
-            station_code, waveform = handle_station_partial(code)
-            if waveform:
-                retrieved_waveforms[station_code] = waveform
-
+        station_failures.update(failures)
     return retrieved_waveforms
