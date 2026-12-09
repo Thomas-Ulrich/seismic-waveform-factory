@@ -6,7 +6,7 @@ from functools import partial
 
 import numpy as np
 from lxml.etree import XMLSyntaxError
-from obspy import UTCDateTime, read, read_inventory
+from obspy import Stream, UTCDateTime, read, read_inventory
 from obspy.clients.fdsn import Client, RoutingClient
 from obspy.clients.fdsn.header import FDSNException, FDSNNoDataException
 from obspy.core.inventory import Inventory
@@ -158,7 +158,6 @@ def get_station_data(
 ):
     exceptions_to_catch = (
         FDSNException,
-        FDSNNoDataException,
         XMLSyntaxError,
         gzip.BadGzipFile,
         ConnectionError,
@@ -208,6 +207,9 @@ def get_station_data(
 
                 inv.extend(inventory)
                 save_station_data(inventory, level, path_observations)
+                break
+            except FDSNNoDataException:
+                print(f"No {level} metadata for {retry_message}")
                 break
             except exceptions_to_catch as e:
                 if retry_count == max_retries - 1:
@@ -348,6 +350,46 @@ def find_saturated_channels(
     return sorted(saturated)
 
 
+def _cached_mseed_files(code, kind_vd, starttime, path_observations):
+    pattern = f"{code}_*_{kind_vd}_{starttime.date}.mseed"
+    return sorted(glob.glob(os.path.join(path_observations, pattern)))
+
+
+def _download_waveform_batches(client, codes, channel, starttime, endtime):
+    waveforms = {}
+    batch_size = 10
+    for offset in range(0, len(codes), batch_size):
+        batch = codes[offset : offset + batch_size]
+        requests = [
+            (*code.split("."), "00,--", channel, starttime, endtime) for code in batch
+        ]
+        try:
+            stream = client.get_waveforms_bulk(requests)
+        except FDSNNoDataException:
+            stream = Stream()
+        except (
+            FDSNException,
+            XMLSyntaxError,
+            gzip.BadGzipFile,
+            ConnectionError,
+            NotImplementedError,
+        ) as error:
+            print(
+                f"Bulk waveform request failed ({type(error).__name__}); "
+                "trying stations individually."
+            )
+            continue
+
+        # A completed batch can omit stations for which there are no waveforms.
+        batch_waveforms = {code: Stream() for code in batch}
+        for trace in stream:
+            code = f"{trace.stats.network}.{trace.stats.station}"
+            if code in batch_waveforms:
+                batch_waveforms[code].append(trace)
+        waveforms.update(batch_waveforms)
+    return waveforms
+
+
 def _retrieve_waveforms(
     network_station,
     client_name,
@@ -361,6 +403,7 @@ def _retrieve_waveforms(
     *,
     client=None,
     response_inventory=None,
+    raw_waveforms=None,
 ):
     level = "response"
 
@@ -385,9 +428,9 @@ def _retrieve_waveforms(
                     sac_file_needed = False
 
         for station in stations.copy():
-            pattern = f"{network}.{station}_*_{kind_vd}_{t1.date}.mseed"
-            search_path = os.path.join(path_observations, pattern)
-            matching_files = sorted(glob.glob(search_path))
+            matching_files = _cached_mseed_files(
+                f"{network}.{station}", kind_vd, t1, path_observations
+            )
             if matching_files:
                 fullfname = matching_files[0]
                 if not sac_file_needed:
@@ -444,7 +487,9 @@ def _retrieve_waveforms(
             }
             print(kargs)
             # Get waveforms for all channels
-            st_obs0 = get_waveforms(**kargs)
+            st_obs0 = None if raw_waveforms is None else raw_waveforms.get(code)
+            if st_obs0 is None:
+                st_obs0 = get_waveforms(**kargs)
             if not st_obs0:
                 continue
 
@@ -677,6 +722,7 @@ def handle_station(
     *,
     client=None,
     response_inventory=None,
+    raw_waveforms=None,
 ):
     """Handle a single station: read preprocessed or retrieve raw waveforms."""
     network, station = code.split(".")
@@ -707,6 +753,7 @@ def handle_station(
         is_regional,
         client=client,
         response_inventory=response_inventory,
+        raw_waveforms=raw_waveforms,
     )
     if code in retrieved_waveforms_tmp:
         return code, retrieved_waveforms_tmp[code]
@@ -730,10 +777,33 @@ def retrieve_waveforms(
     *,
     client=None,
     response_inventory=None,
+    bulk=False,
 ):
-    """Retrieve waveforms, using prefetched responses when provided."""
+    """Retrieve waveforms, optionally batching uncached MiniSEED downloads."""
     retrieved_waveforms = {}
     assert output_format in ["sac", "mseed"]
+    raw_waveforms = None
+    if (
+        bulk
+        and output_format == "mseed"
+        and response_inventory is not None
+        and callable(getattr(client, "get_waveforms_bulk", None))
+    ):
+        station_codes = list(dict.fromkeys(station_codes))
+        with_responses = {
+            f"{net.code}.{sta.code}" for net in response_inventory for sta in net
+        }
+        preprocessed = processed_data.get("station_files", {})
+        pending = [
+            code
+            for code in station_codes
+            if code in with_responses
+            and code not in preprocessed
+            and not _cached_mseed_files(code, kind_vd, starttime, path_observations)
+        ]
+        raw_waveforms = _download_waveform_batches(
+            client, pending, channel, starttime, endtime
+        )
     # Predefine arguments using partial
     handle_station_partial = partial(
         handle_station,
@@ -748,6 +818,7 @@ def retrieve_waveforms(
         is_regional=is_regional,
         client=client,
         response_inventory=response_inventory,
+        raw_waveforms=raw_waveforms,
     )
 
     if parallel:

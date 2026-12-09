@@ -617,6 +617,7 @@ def select_stations(
             is_regional=not is_teleseismic,
             client=client,
             response_inventory=responses,
+            bulk=True,
         )
 
         retrieved_codes = list(retrieved_waveforms.keys())
