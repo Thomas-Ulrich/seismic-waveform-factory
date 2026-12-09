@@ -153,6 +153,8 @@ def get_station_data(
     t2,
     path_observations,
     network_wise=True,
+    *,
+    fallback_to_individual=False,
 ):
     exceptions_to_catch = (
         FDSNException,
@@ -172,6 +174,9 @@ def get_station_data(
     if isinstance(client_or_clientname, str):
         client_or_clientname = initialize_client(client_or_clientname)
 
+    batch_with_fallback = (
+        network_wise and fallback_to_individual and len(stations_not_cached) > 1
+    )
     if network_wise:
         station_param = [",".join(stations_not_cached)]
     else:
@@ -179,7 +184,7 @@ def get_station_data(
 
     for station in station_param:
         retry_message = f"network {network} at station(s) {station}"
-        max_retries = 5
+        max_retries = 1 if batch_with_fallback else 5
         for retry_count in range(max_retries):
             kargs = {}
             station_service = getattr(client_or_clientname, "services", {}).get(
@@ -215,6 +220,25 @@ def get_station_data(
                         f" {e.__class__.__name__}"
                     )
                 continue
+    if batch_with_fallback:
+        returned = {sta.code for net in inv if net.code == network for sta in net}
+        missing = [
+            station for station in stations_not_cached if station not in returned
+        ]
+        if missing:
+            inv.extend(
+                get_station_data(
+                    client_or_clientname,
+                    network,
+                    missing,
+                    channel,
+                    level,
+                    t1,
+                    t2,
+                    path_observations,
+                    network_wise=False,
+                )
+            )
     inv = filter_channels_by_availability(inv, t1, t2)
     return inv
 
@@ -334,9 +358,11 @@ def _retrieve_waveforms(
     output_format,
     selected_channels,
     is_regional,
+    *,
+    client=None,
+    response_inventory=None,
 ):
     level = "response"
-    client_initialized = False
 
     os.makedirs(path_observations, exist_ok=True)
     retrieved_waveforms = {}
@@ -378,22 +404,10 @@ def _retrieve_waveforms(
 
         if not stations:
             continue
-        if not client_initialized:
+        if client is None:
             client = initialize_client(client_name)
 
-        if level == "channel":
-            inventory = get_station_data(
-                client,
-                network,
-                stations,
-                selected_channels,
-                level,
-                t1,
-                t2,
-                path_observations,
-                network_wise=True,
-            )
-        else:
+        if response_inventory is None:
             inventory = get_station_data(
                 client,
                 network,
@@ -405,6 +419,12 @@ def _retrieve_waveforms(
                 path_observations,
                 network_wise=False,
             )
+        else:
+            inventory = Inventory()
+            for station in stations:
+                inventory.extend(
+                    response_inventory.select(network=network, station=station)
+                )
         if len(inventory) == 0:
             print(f"could not get {level} for {network}")
             continue
@@ -654,6 +674,9 @@ def handle_station(
     processed_data,
     channel,
     is_regional,
+    *,
+    client=None,
+    response_inventory=None,
 ):
     """Handle a single station: read preprocessed or retrieve raw waveforms."""
     network, station = code.split(".")
@@ -682,6 +705,8 @@ def handle_station(
         output_format,
         channel,
         is_regional,
+        client=client,
+        response_inventory=response_inventory,
     )
     if code in retrieved_waveforms_tmp:
         return code, retrieved_waveforms_tmp[code]
@@ -702,7 +727,11 @@ def retrieve_waveforms(
     parallel=False,
     channel="*",
     is_regional=True,
+    *,
+    client=None,
+    response_inventory=None,
 ):
+    """Retrieve waveforms, using prefetched responses when provided."""
     retrieved_waveforms = {}
     assert output_format in ["sac", "mseed"]
     # Predefine arguments using partial
@@ -717,6 +746,8 @@ def retrieve_waveforms(
         output_format=output_format,
         channel=channel,
         is_regional=is_regional,
+        client=client,
+        response_inventory=response_inventory,
     )
 
     if parallel:
@@ -725,7 +756,7 @@ def retrieve_waveforms(
             # Submit tasks for all stations
             futures = {
                 executor.submit(handle_station_partial, code): code
-                for code in station_codes
+                for code in dict.fromkeys(station_codes)
             }
 
             # Collect results as tasks complete

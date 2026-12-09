@@ -587,6 +587,22 @@ def select_stations(
             f"{net}.{sta}" for net, stas in net_sta_dict.items() for sta in stas
         ]
 
+        responses = Inventory()
+        for network, stations in net_sta_dict.items():
+            responses.extend(
+                get_station_data(
+                    client,
+                    network,
+                    stations,
+                    channel,
+                    "response",
+                    starttime,
+                    endtime,
+                    path_observations,
+                    fallback_to_individual=True,
+                )
+            )
+
         retrieved_waveforms = retrieve_waveforms(
             network_station,
             client_name,
@@ -596,8 +612,11 @@ def select_stations(
             endtime,
             processed_data=processed_data,
             output_format=store_format,
+            parallel=True,
             channel=channel,
             is_regional=not is_teleseismic,
+            client=client,
+            response_inventory=responses,
         )
 
         retrieved_codes = list(retrieved_waveforms.keys())
@@ -648,7 +667,7 @@ def select_stations(
             starttime,
             endtime,
             path_observations,
-            network_wise=False,
+            fallback_to_individual=True,
         )
         cached_codes = {f"{net.code}.{sta.code}" for net in inventory for sta in net}
         missing = sorted({f"{network}.{sta}" for sta in stations} - cached_codes)
