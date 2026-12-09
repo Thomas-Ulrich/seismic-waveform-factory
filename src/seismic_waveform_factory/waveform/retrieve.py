@@ -4,8 +4,9 @@ import logging
 import os
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import contextmanager, nullcontext
+from fnmatch import fnmatchcase
 from functools import partial
-from threading import Event, Thread
+from threading import Event, Lock, Thread
 from time import monotonic
 
 import numpy as np
@@ -21,11 +22,86 @@ from requests.exceptions import ConnectionError
 logger = logging.getLogger(__name__)
 
 
+class AutoFDSNClient:
+    """Route BK and NC requests to NCEDC and other networks to EarthScope."""
+
+    ncedc_networks = ("BK", "NC")
+
+    def __init__(self):
+        self._clients = {}
+        self._lock = Lock()
+
+    def _client(self, provider):
+        with self._lock:
+            if provider not in self._clients:
+                self._clients[provider] = initialize_client(provider)
+            return self._clients[provider]
+
+    def _provider(self, network):
+        return "NCEDC" if network in self.ncedc_networks else "EARTHSCOPE"
+
+    def get_stations(self, *, network="*", **kwargs):
+        selectors = network.split(",")
+        ncedc = [
+            code
+            for code in self.ncedc_networks
+            if any(fnmatchcase(code, selector) for selector in selectors)
+        ]
+        earthscope = [
+            selector for selector in selectors if selector not in self.ncedc_networks
+        ]
+        inventory = Inventory()
+        for provider, networks in (("EARTHSCOPE", earthscope), ("NCEDC", ncedc)):
+            if not networks:
+                continue
+            client = self._client(provider)
+            params = kwargs.copy()
+            capabilities = client.services.get("station", {})
+            # These optional parameters vary by data center.
+            if "includeavailability" in capabilities:
+                params.setdefault("includeavailability", True)
+            else:
+                params.pop("includeavailability", None)
+            if "includerestricted" not in capabilities:
+                params.pop("includerestricted", None)
+            try:
+                result = client.get_stations(network=",".join(networks), **params)
+            except FDSNNoDataException:
+                continue
+            if provider == "EARTHSCOPE":
+                result.networks = [net for net in result if net.code not in ncedc]
+            inventory.extend(result)
+
+        if not inventory.networks:
+            raise FDSNNoDataException(f"No station metadata for {network}")
+        return inventory
+
+    def get_waveforms(self, *, network, **kwargs):
+        return self._client(self._provider(network)).get_waveforms(
+            network=network, **kwargs
+        )
+
+    def get_waveforms_bulk(self, requests):
+        by_provider = {}
+        for request in requests:
+            by_provider.setdefault(self._provider(request[0]), []).append(request)
+
+        stream = Stream()
+        for provider, batch in by_provider.items():
+            try:
+                stream += self._client(provider).get_waveforms_bulk(batch)
+            except FDSNNoDataException:
+                continue
+        return stream
+
+
 def initialize_client(client_name):
     exceptions_to_catch = (UnicodeDecodeError,)
     max_retries = 5
 
     assert isinstance(client_name, str)
+    if client_name.lower() == "auto":
+        return AutoFDSNClient()
 
     for retry_count in range(max_retries):
         try:

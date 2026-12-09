@@ -319,7 +319,7 @@ def load_or_create_inventory(
         kargs["endtime"] = endtime
         kargs["level"] = level
         kargs["channel"] = channel
-        if "includeavailability" in client.services.get("station", {}):
+        if "includeavailability" in getattr(client, "services", {}).get("station", {}):
             kargs["includeavailability"] = True
 
         logger.debug("running client.get_stations with:")

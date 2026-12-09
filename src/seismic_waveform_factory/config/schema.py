@@ -66,7 +66,10 @@ CONFIG_SCHEMA = {
             "client": {
                 "default": "earthscope",
                 "type": str,
-                "doc": "obspy client name to retrieve station data",
+                "doc": (
+                    "ObsPy FDSN client name, or auto to use NCEDC for BK and NC "
+                    "and EarthScope for other networks"
+                ),
             },
             "line_colors": {
                 "default": [],
