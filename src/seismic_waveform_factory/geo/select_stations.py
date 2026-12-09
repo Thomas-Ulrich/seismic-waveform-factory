@@ -466,7 +466,7 @@ def select_stations(
             path_observations,
             spatial_range,
             t_before,
-            t_before,
+            t_after,
             channel,
         )
         inventory = remove_synthetics_from_inventory(inventory)
