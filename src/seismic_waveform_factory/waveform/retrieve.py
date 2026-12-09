@@ -428,8 +428,6 @@ def _retrieve_waveforms(
             if not st_obs0:
                 continue
 
-            st_obs0.attach_response(inventory)
-
             # Dynamically select a band with actual data
             selected_band = select_band_with_data(st_obs0, channels, is_regional)
             if not selected_band:
@@ -535,6 +533,10 @@ def write_mseed_files(st_obs0, code, selected_band, kind_vd, t1, path_observatio
     """
     fname = f"{code}_{selected_band}_{kind_vd}_{t1.date}.mseed"
     fullfname = os.path.join(path_observations, fname)
+    # The input encoding may no longer match the response-corrected data.
+    for trace in st_obs0:
+        if "mseed" in trace.stats:
+            trace.stats.mseed.pop("encoding", None)
     st_obs0.write(fullfname, format="MSEED")
     print(f"done writing {fullfname}")
 
