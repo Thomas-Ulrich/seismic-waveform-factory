@@ -3,7 +3,7 @@ import gzip
 import logging
 import os
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from functools import partial
 from threading import Event, Thread
 from time import monotonic
@@ -793,6 +793,7 @@ def retrieve_waveforms(
     response_inventory=None,
     bulk=False,
     station_failures=None,
+    show_progress=True,
 ):
     """Retrieve waveforms. Pass station_failures to collect results
     without a summary."""
@@ -802,9 +803,13 @@ def retrieve_waveforms(
     assert output_format in ["sac", "mseed"]
     completed = 0
     phase = "Retrieving and processing waveforms"
-    with retrieval_progress(
-        lambda: f"{phase}: {completed}/{len(station_codes)} stations finished"
-    ):
+    progress = nullcontext()
+    if show_progress:
+        progress = retrieval_progress(
+            lambda: f"{phase}: {completed}/{len(station_codes)} stations finished"
+        )
+
+    with progress:
         raw_waveforms = None
         if (
             bulk
