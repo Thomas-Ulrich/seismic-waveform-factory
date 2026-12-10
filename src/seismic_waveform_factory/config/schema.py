@@ -174,6 +174,12 @@ CONFIG_SCHEMA = {
                 "doc": "Mode for generating Instaseis synthetics.",
                 "when": {"type": "instaseis"},
             },
+            "green_cache_dir": {
+                "default": None,
+                "type": str,
+                "doc": "Optional directory for reusing Axitra Green's functions.",
+                "when": {"type": "axitra"},
+            },
             "path_computed_synthetics": {
                 "default": "./computed_synthetics",
                 "type": str,

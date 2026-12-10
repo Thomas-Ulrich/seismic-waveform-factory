@@ -287,6 +287,7 @@ def main(args):
                 wf_syn_config["duration"],
                 wf_syn_config["velocity_model"],
                 my_path,
+                green_cache_dir=wf_syn_config["green_cache_dir"],
             )
 
         elif syn_type == "pyprop8":

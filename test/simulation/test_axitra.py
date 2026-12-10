@@ -77,9 +77,10 @@ def test_axitra_convolves_each_source_and_applies_unit_and_time_scaling(axitra_b
 
 
 def test_axitra_projects_receivers_and_builds_station_stream(
-    axitra_backend, point_source_file, tmp_path
+    axitra_backend, point_source_file, tmp_path, monkeypatch
 ):
     adapter, external = axitra_backend
+    monkeypatch.chdir(tmp_path)
     model_path = tmp_path / "velocity.txt"
     model_path.write_text("2000 5000 2800 2500\n0 6000 3500 2700\n")
     parameters = external.moment.green.return_value
@@ -123,3 +124,103 @@ def test_axitra_projects_receivers_and_builds_station_stream(
         [trace.data[1] for trace in traces], [0.5, 1.5, 2.5, 1, 3, 5]
     )
     parameters.clean.assert_called_once_with()
+
+
+def test_green_cache_reuses_solver_output_and_invalidates_changed_inputs(
+    axitra_backend, point_source_file, tmp_path, monkeypatch
+):
+    from pathlib import Path
+
+    adapter, external = axitra_backend
+    monkeypatch.chdir(tmp_path)
+    binary = tmp_path / "axitra"
+    binary.write_bytes(b"first build")
+    model_path = tmp_path / "velocity.txt"
+    model_path.write_text("2000 5000 2800 2500\n0 6000 3500 2700\n")
+    cache = tmp_path / "greens"
+
+    def new_job(model, stations, sources, *, id, duration, fmax, **kwargs):
+        sid = f"axi_{id}"
+
+        def clean():
+            for item in tmp_path.glob(f"{sid}.*"):
+                item.unlink()
+
+        return SimpleNamespace(
+            sid=sid,
+            model=model,
+            stations=stations,
+            sources=sources,
+            duration=duration,
+            fmax=fmax,
+            clean=clean,
+        )
+
+    def save_files(job):
+        Path(f"{job.sid}.data").write_text(
+            f'{job.duration} {job.fmax} "{job.sid}.source" "{job.sid}.stat"\n'
+            + repr(job.model.tolist())
+        )
+        np.savetxt(f"{job.sid}.source", job.sources)
+        np.savetxt(f"{job.sid}.stat", job.stations)
+
+    def run_green(job):
+        Path(f"{job.sid}.res").write_bytes(b"green result")
+        Path(f"{job.sid}.head").write_text("green header")
+        return 0
+
+    def convolve(job, history, **kwargs):
+        assert Path(f"{job.sid}.res").read_bytes() == b"green result"
+        assert Path(f"{job.sid}.head").read_text() == "green header"
+        assert Path(f"{job.sid}.source").is_file()
+        green = np.zeros((1, 8))
+        green[0, 0] = history[0, 1] / 2e15
+        return np.arange(8) * 0.5, green, green, green
+
+    external.Axitra.side_effect = new_job
+    external.moment.save_files = Mock(side_effect=save_files)
+    external.moment.run_green_fortran = Mock(side_effect=run_green)
+    external.moment.conv.side_effect = convolve
+    stations = {"XX.A": (12.1, 45)}
+
+    def compute(coords=stations):
+        (stream,) = adapter.generate_synthetics_axitra(
+            [point_source_file],
+            coords,
+            UTCDateTime(0),
+            "velocity",
+            1,
+            4,
+            model_path,
+            tmp_path,
+            green_cache_dir=cache,
+        )
+        assert not list(tmp_path.glob("axi_*.*"))
+        return stream[0].data
+
+    baseline = compute()
+    np.testing.assert_array_equal(compute(), baseline)
+    assert external.moment.run_green_fortran.call_count == 1
+
+    with h5py.File(point_source_file, "r+") as data:
+        data["moment_tensors"][0] *= 2
+    np.testing.assert_allclose(compute(), 2 * baseline)
+    assert external.moment.run_green_fortran.call_count == 1
+
+    (archive,) = cache.glob("*.zip")
+    archive.write_bytes(b"broken archive")
+    np.testing.assert_allclose(compute(), 2 * baseline)
+    assert external.moment.run_green_fortran.call_count == 2
+
+    compute({"XX.A": (12.2, 45)})
+    binary.write_bytes(b"second build")
+    compute()
+    assert external.moment.run_green_fortran.call_count == 4
+
+    binary.write_bytes(b"failing build")
+    external.moment.run_green_fortran.side_effect = None
+    external.moment.run_green_fortran.return_value = 2
+    with pytest.raises(RuntimeError, match="solver failed"):
+        compute()
+    assert len(list(cache.iterdir())) == 3
+    assert not list(tmp_path.glob("axi_*.*"))

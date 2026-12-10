@@ -1,3 +1,13 @@
+import hashlib
+import logging
+import os
+from contextlib import contextmanager
+from pathlib import Path
+from shutil import copyfileobj
+from tempfile import NamedTemporaryFile
+from secrets import randbelow
+from zipfile import BadZipFile, ZipFile
+
 import h5py
 import numpy as np
 from axitra import Axitra, moment
@@ -8,6 +18,92 @@ from scipy.signal import fftconvolve
 from tqdm import tqdm
 
 from seismic_waveform_factory.utils import cmt
+
+
+logger = logging.getLogger(__name__)
+GREEN_OUTPUTS = (".head", ".res")
+
+
+@contextmanager
+def _axitra_job_id():
+    # The convolution extension formats IDs as at most three decimal digits.
+    start = randbelow(999)
+    for offset in range(999):
+        job_id = (start + offset) % 999 + 1
+        reservation = Path(f".axitra-{job_id}.lock")
+        try:
+            reservation.touch(exist_ok=False)
+        except FileExistsError:
+            continue
+        try:
+            if not any(Path().glob(f"axi_{job_id}.*")):
+                yield job_id
+                return
+        finally:
+            reservation.unlink(missing_ok=True)
+    raise RuntimeError("No Axitra scratch IDs available in the working directory")
+
+
+def _green_archive_path(ap, cache_dir, executable_digest):
+    # Hash the actual solver inputs. Only the scratch filenames vary between runs.
+    digest = hashlib.sha256(b"axitra-moment-green-v1")
+    digest.update(executable_digest)
+    for suffix in (".data", ".source", ".stat"):
+        data = Path(f"{ap.sid}{suffix}").read_bytes()
+        if suffix == ".data":
+            for filename in (".source", ".stat"):
+                data = data.replace(
+                    f'"{ap.sid}{filename}"'.encode(), f'"axi{filename}"'.encode()
+                )
+        digest.update(hashlib.sha256(data).digest())
+    return cache_dir / f"{digest.hexdigest()}.zip"
+
+
+def _restore_greens(archive_path, ap):
+    try:
+        with ZipFile(archive_path) as archive:
+            for suffix in GREEN_OUTPUTS:
+                if archive.getinfo(suffix).file_size == 0:
+                    raise BadZipFile(f"Empty Axitra output {suffix}")
+                with (
+                    archive.open(suffix) as source,
+                    open(f"{ap.sid}{suffix}", "wb") as target,
+                ):
+                    copyfileobj(source, target)
+    except FileNotFoundError:
+        return False
+    except (BadZipFile, EOFError, KeyError) as error:
+        logger.warning("Ignoring invalid Axitra cache %s: %s", archive_path, error)
+        for suffix in GREEN_OUTPUTS:
+            Path(f"{ap.sid}{suffix}").unlink(missing_ok=True)
+        return False
+    return True
+
+
+def _generate_or_restore_greens(ap, cache_dir, executable_digest):
+    moment.save_files(ap)
+    archive_path = _green_archive_path(ap, cache_dir, executable_digest)
+    if _restore_greens(archive_path, ap):
+        logger.info("Using cached Axitra Green's functions from %s", archive_path)
+        return
+
+    status = moment.run_green_fortran(ap)
+    if status != 0:
+        raise RuntimeError(f"Axitra Green's function solver failed (status {status})")
+
+    # Publish both files together so parallel readers never see a partial entry.
+    with NamedTemporaryFile(dir=cache_dir, suffix=".tmp", delete=False) as temporary:
+        temporary_path = Path(temporary.name)
+    try:
+        with ZipFile(temporary_path, mode="w") as archive:
+            for suffix in GREEN_OUTPUTS:
+                output = Path(f"{ap.sid}{suffix}")
+                if not output.is_file() or output.stat().st_size == 0:
+                    raise RuntimeError(f"Axitra did not produce {output}")
+                archive.write(output, arcname=suffix)
+        os.replace(temporary_path, archive_path)
+    finally:
+        temporary_path.unlink(missing_ok=True)
 
 
 def create_axitra_station_file(station_coords):
@@ -128,7 +224,18 @@ def generate_synthetics_axitra(
     duration,
     vel_model_fname,
     path_axitra,
+    green_cache_dir=None,
 ):
+    cache_dir = None
+    if green_cache_dir is not None:
+        cache_dir = Path(green_cache_dir)
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        executable = hashlib.sha256()
+        with (Path(path_axitra) / "axitra").open("rb") as binary:
+            for block in iter(lambda: binary.read(1 << 20), b""):
+                executable.update(block)
+        executable_digest = executable.digest()
+
     lst = []
     nsta = len(station_coords)
 
@@ -160,22 +267,30 @@ def generate_synthetics_axitra(
                     array[:, 1], array[:, 2]
                 )
 
-        ap = Axitra(
-            model,
-            stations_array_axitra,
-            sources,
-            fmax=fmax,
-            duration=duration,
-            xl=0.0,
-            latlon=latlon,
-            axpath=path_axitra,
-        )
-        ap = moment.green(ap)
-
-        dt_axitra, synth = generate_synthetics_from_axitra_green_functions(
-            ap, dt_stf, stf, hist, nsta, kind_vd
-        )
-        st_syn = create_synthetic_stream(onset, dt_axitra, station_coords, synth)
-        lst.append(st_syn)
-        ap.clean()
+        with _axitra_job_id() as job_id:
+            ap = Axitra(
+                model,
+                stations_array_axitra,
+                sources,
+                fmax=fmax,
+                duration=duration,
+                xl=0.0,
+                latlon=latlon,
+                axpath=path_axitra,
+                id=job_id,
+            )
+            try:
+                if cache_dir is None:
+                    ap = moment.green(ap)
+                else:
+                    _generate_or_restore_greens(ap, cache_dir, executable_digest)
+                dt_axitra, synth = generate_synthetics_from_axitra_green_functions(
+                    ap, dt_stf, stf, hist, nsta, kind_vd
+                )
+                st_syn = create_synthetic_stream(
+                    onset, dt_axitra, station_coords, synth
+                )
+                lst.append(st_syn)
+            finally:
+                ap.clean()
     return lst

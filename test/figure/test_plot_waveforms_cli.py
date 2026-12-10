@@ -178,6 +178,7 @@ def test_backend_receives_deduplicated_nonempty_sources(
         config.update(fmax=2, duration=20, velocity_model="model.txt")
     if backend == "axitra":
         config["path"] = [str(tmp_path)]
+        config["green_cache_dir"] = "axitra-greens"
     plot_config["synthetics"] = [config]
     plot_config["waveform_plots"][0]["synthetics"] = ["model"]
     plot_config["waveform_plots"].append(
@@ -194,6 +195,8 @@ def test_backend_receives_deduplicated_nonempty_sources(
     run_plot(plot_config, tmp_path, monkeypatch)
 
     synthesize.assert_called_once()
+    if backend == "axitra":
+        assert synthesize.call_args.kwargs == {"green_cache_dir": "axitra-greens"}
     request = synthesize.call_args.args
     offset = int(backend == "instaseis")
     assert request[offset : offset + 4] == (
