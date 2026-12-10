@@ -51,6 +51,12 @@ def add_parser(subparsers):
         help="kind of stations to select.",
     )
 
+    parser.add_argument(
+        "--min_p_snr",
+        type=float,
+        help="Minimum vertical-component P-wave SNR for teleseismic stations.",
+    )
+
     # defer importing the heavy main function until execution
     def run(args):
         from seismic_waveform_factory.geo.select_stations import main

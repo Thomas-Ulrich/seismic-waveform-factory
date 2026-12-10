@@ -351,6 +351,30 @@ def compute_min_max_coords(fault_info):
     return (min(xs), max(xs)), (min(ys), max(ys))
 
 
+def _p_wave_snr(stream, arrival):
+    """Measure the standard-deviation ratio around a predicted P arrival."""
+    noise_start, noise_end = arrival - 105, arrival - 5
+    signal_start, signal_end = arrival + 5, arrival + 105
+    ratios = []
+    for trace in stream.select(component="Z"):
+        if trace.stats.starttime > noise_start or trace.stats.endtime < signal_end:
+            continue
+        if np.ma.is_masked(trace.data) or not np.all(np.isfinite(trace.data)):
+            continue
+        upper_frequency = min(0.5, 0.45 * trace.stats.sampling_rate)
+        if upper_frequency <= 0.01:
+            continue
+        filtered = trace.copy().detrend("linear")
+        filtered.filter(
+            "bandpass", freqmin=0.01, freqmax=upper_frequency, zerophase=True
+        )
+        noise = filtered.slice(noise_start, noise_end).data.std()
+        signal = filtered.slice(signal_start, signal_end).data.std()
+        if np.isfinite(noise) and np.isfinite(signal) and noise > 0:
+            ratios.append(signal / noise)
+    return max(ratios, default=None)
+
+
 def select_stations(
     config_file,
     number_stations,
@@ -360,6 +384,8 @@ def select_stations(
     store_format,
     azimuthal,
     station_kind,
+    *,
+    min_p_snr=None,
 ):
     cfg = ConfigLoader(config_file, CONFIG_SCHEMA)
 
@@ -379,6 +405,15 @@ def select_stations(
     else:
         is_teleseismic = station_kind == "global"
     logger.debug(f"station_kind: {station_kind}, is_teleseismic {is_teleseismic}")
+
+    if min_p_snr is not None:
+        if not is_teleseismic or not np.isfinite(min_p_snr) or min_p_snr <= 0:
+            raise ValueError(
+                "min_p_snr must be positive and used with teleseismic selection"
+            )
+        from obspy.taup import TauPyModel
+
+        travel_time_model = TauPyModel(model="ak135")
 
     key = "global" if is_teleseismic else "regional"
 
@@ -662,6 +697,31 @@ def select_stations(
                 show_progress=False,
             )
 
+            if min_p_snr is not None:
+                phase = "checking P-wave signal-to-noise ratios"
+                for row in new_rows.itertuples(index=False):
+                    stream = retrieved_waveforms.get(row.code)
+                    if stream is None:
+                        continue
+                    arrivals = travel_time_model.get_travel_times(
+                        source_depth_in_km=event["depth_in_km"],
+                        distance_in_degree=row.distance,
+                        phase_list=["P", "p"],
+                    )
+                    if not arrivals:
+                        station_failures[row.code] = "no predicted P arrival"
+                    else:
+                        snr = _p_wave_snr(stream, event["onset"] + arrivals[0].time)
+                        if snr is None:
+                            station_failures[row.code] = "P-wave SNR unavailable"
+                        elif snr < min_p_snr:
+                            station_failures[
+                                row.code
+                            ] = f"P-wave SNR {snr:.2f} below {min_p_snr:g}"
+                        else:
+                            continue
+                    del retrieved_waveforms[row.code]
+
             retrieved_codes = list(retrieved_waveforms.keys())
             retrieved_rows = selected_stations[
                 selected_stations["code"].isin(retrieved_codes)
@@ -751,4 +811,5 @@ def main(args):
         args.store_format,
         args.azimuthal,
         args.station_kind,
+        min_p_snr=args.min_p_snr,
     )
