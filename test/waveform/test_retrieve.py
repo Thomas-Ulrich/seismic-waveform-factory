@@ -7,6 +7,7 @@ from obspy.clients.fdsn.header import FDSNNoDataException
 from obspy.core.inventory import Channel, Inventory, Network, Response, Station
 from obspy.core.inventory.util import DataAvailability
 from obspy.core.util.obspy_types import ObsPyException
+from requests.exceptions import ConnectionError
 
 from seismic_waveform_factory.waveform import retrieve
 
@@ -105,7 +106,7 @@ def test_station_metadata_requests_only_cache_misses_and_retries(tmp_path, monke
     retrieve.save_station_data(inventory(station("CACHED")), "channel", tmp_path)
     client = Mock(services={"station": {"includeavailability": True}})
     client.get_stations.side_effect = [
-        FDSNNoDataException("no data"),
+        ConnectionError("temporary network failure"),
         inventory(station("DATA", channel("BHZ")), station("OTHER")),
     ]
     initialize = Mock(return_value=client)
@@ -147,8 +148,9 @@ def test_station_metadata_requests_only_cache_misses_and_retries(tmp_path, monke
 
 def test_station_request_skips_unavailable_station_and_keeps_going(tmp_path):
     client = Mock(services={})
-    client.get_stations.side_effect = [FDSNNoDataException("no data")] * 5 + [
-        inventory(station("DATA", channel("BHZ")))
+    client.get_stations.side_effect = [
+        FDSNNoDataException("no data"),
+        inventory(station("DATA", channel("BHZ"))),
     ]
 
     result = retrieve.get_station_data(
@@ -166,7 +168,7 @@ def test_station_request_skips_unavailable_station_and_keeps_going(tmp_path):
     assert result.get_contents()["channels"] == ["XX.DATA..BHZ"]
     assert [
         request.kwargs["station"] for request in client.get_stations.call_args_list
-    ] == (["MISSING"] * 5 + ["DATA"])
+    ] == (["MISSING", "DATA"])
     assert not (tmp_path / "XX_MISSING_response.xml").exists()
 
 
@@ -363,7 +365,8 @@ def test_client_initialization_retries_decode_errors(monkeypatch, name, uses_rou
     )
 
     assert retrieve.initialize_client(name) is client
-    assert constructor.call_args_list == [call(name), call(name)]
+    expected_call = call(name) if uses_router else call(name, timeout=120)
+    assert constructor.call_args_list == [expected_call, expected_call]
     other_constructor.assert_not_called()
 
 
