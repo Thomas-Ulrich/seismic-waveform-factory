@@ -6,7 +6,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import contextmanager, nullcontext
 from fnmatch import fnmatchcase
 from functools import partial
-from threading import Event, Lock, Thread
+from threading import BoundedSemaphore, Event, Lock, Thread
 from time import monotonic
 
 import numpy as np
@@ -22,80 +22,188 @@ from requests.exceptions import ConnectionError
 logger = logging.getLogger(__name__)
 
 
-class AutoFDSNClient:
-    """Route BK and NC requests to NCEDC and other networks to EarthScope."""
+NOA_FDSN_URL = "https://eida.gein.noa.gr"
+KOERI_FDSN_URL = "https://eida.koeri.boun.edu.tr"
+GEONET_FDSN_URL = "https://service.geonet.org.nz"
+GEONET_NRT_URL = "https://service-nrt.geonet.org.nz"
+INGV_FDSN_URL = "https://webservices.ingv.it"
+SCEDC_FDSN_URL = "https://service.scedc.caltech.edu"
+CNSN_FDSN_URL = "https://earthquakescanada.nrcan.gc.ca"
+EPOS_FRANCE_FDSN_URL = "https://seisdata.epos-france.fr"
 
-    ncedc_networks = ("BK", "NC")
+
+class AutoFDSNClient:
+    """Route network-specific requests to their regional FDSN archives."""
+
+    regional_networks = {
+        "NCEDC": ("BK", "NC"),
+        NOA_FDSN_URL: ("HA", "HC", "HI", "HL", "HP", "HT"),
+        KOERI_FDSN_URL: ("KO",),
+        GEONET_FDSN_URL: ("NZ",),
+        INGV_FDSN_URL: ("IV",),
+        SCEDC_FDSN_URL: ("CI",),
+        CNSN_FDSN_URL: ("CN",),
+        EPOS_FRANCE_FDSN_URL: ("FR", "RA", "GL", "MQ", "PF", "QM", "WI"),
+        "https://geofon.gfz.de": ("CX", "GE"),
+    }
 
     def __init__(self):
         self._clients = {}
-        self._lock = Lock()
+        self._client_locks = {
+            provider: Lock()
+            for provider in (*self.regional_networks, "EARTHSCOPE", GEONET_NRT_URL)
+        }
+        self._scedc_downloads = BoundedSemaphore(3)
 
     def _client(self, provider):
-        with self._lock:
+        with self._client_locks[provider]:
             if provider not in self._clients:
-                self._clients[provider] = initialize_client(provider)
+                self._clients[provider] = initialize_client(provider, timeout=20)
             return self._clients[provider]
 
     def _provider(self, network):
-        return "NCEDC" if network in self.ncedc_networks else "EARTHSCOPE"
+        for provider, networks in self.regional_networks.items():
+            if network in networks:
+                return provider
+        return "EARTHSCOPE"
 
     def get_stations(self, *, network="*", **kwargs):
         selectors = network.split(",")
-        ncedc = [
-            code
-            for code in self.ncedc_networks
-            if any(fnmatchcase(code, selector) for selector in selectors)
-        ]
+        regional = {
+            provider: [
+                code
+                for code in networks
+                if any(fnmatchcase(code, selector) for selector in selectors)
+            ]
+            for provider, networks in self.regional_networks.items()
+        }
+        routed_codes = {code for networks in regional.values() for code in networks}
         earthscope = [
-            selector for selector in selectors if selector not in self.ncedc_networks
+            selector for selector in selectors if selector not in routed_codes
         ]
+        requests_by_provider = {
+            provider: networks
+            for provider, networks in {"EARTHSCOPE": earthscope, **regional}.items()
+            if networks
+        }
+        results = {}
+        errors = []
+        with ThreadPoolExecutor(max_workers=len(requests_by_provider)) as executor:
+            queries = {
+                provider: executor.submit(
+                    self._get_stations_at, provider, networks, kwargs
+                )
+                for provider, networks in requests_by_provider.items()
+            }
+            for provider, query in queries.items():
+                try:
+                    results[provider] = query.result()
+                except FDSNNoDataException:
+                    continue
+                except (FDSNException, ConnectionError) as error:
+                    logger.warning(
+                        "Station query at %s failed: %s", provider, type(error).__name__
+                    )
+                    errors.append(error)
+
         inventory = Inventory()
-        for provider, networks in (("EARTHSCOPE", earthscope), ("NCEDC", ncedc)):
-            if not networks:
-                continue
-            client = self._client(provider)
-            params = kwargs.copy()
-            capabilities = client.services.get("station", {})
-            # These optional parameters vary by data center.
-            if "includeavailability" in capabilities:
-                params.setdefault("includeavailability", True)
-            else:
-                params.pop("includeavailability", None)
-            if "includerestricted" not in capabilities:
-                params.pop("includerestricted", None)
-            try:
-                result = client.get_stations(network=",".join(networks), **params)
-            except FDSNNoDataException:
-                continue
+        archived_codes = {
+            net.code
+            for provider, result in results.items()
+            if provider != "EARTHSCOPE"
+            for net in result
+        }
+        for provider, result in results.items():
             if provider == "EARTHSCOPE":
-                result.networks = [net for net in result if net.code not in ncedc]
+                result.networks = [
+                    net for net in result if net.code not in archived_codes
+                ]
             inventory.extend(result)
 
-        if not inventory.networks:
-            raise FDSNNoDataException(f"No station metadata for {network}")
-        return inventory
+        if inventory.networks:
+            return inventory
+        if not earthscope:
+            return self._get_stations_at("EARTHSCOPE", selectors, kwargs)
+        if errors:
+            raise errors[0]
+        raise FDSNNoDataException(f"No station metadata for {network}")
+
+    def _get_stations_at(self, provider, networks, kwargs):
+        client = self._client(provider)
+        params = kwargs.copy()
+        capabilities = client.services.get("station", {})
+        # Some servers advertise includeavailability but reject it.
+        if (
+            provider not in (NOA_FDSN_URL, KOERI_FDSN_URL, INGV_FDSN_URL, CNSN_FDSN_URL)
+            and "includeavailability" in capabilities
+        ):
+            params.setdefault("includeavailability", True)
+        else:
+            params.pop("includeavailability", None)
+        if "includerestricted" not in capabilities:
+            params.pop("includerestricted", None)
+        return client.get_stations(network=",".join(networks), **params)
+
+    def _waveform_provider(self, network, starttime):
+        provider = self._provider(network)
+        if (
+            provider == GEONET_FDSN_URL
+            and UTCDateTime(starttime) >= UTCDateTime() - 7 * 86400
+        ):
+            return GEONET_NRT_URL
+        return provider
 
     def get_waveforms(self, *, network, **kwargs):
-        return self._client(self._provider(network)).get_waveforms(
-            network=network, **kwargs
-        )
+        provider = self._waveform_provider(network, kwargs.get("starttime"))
+        if (
+            provider in (GEONET_FDSN_URL, GEONET_NRT_URL)
+            and kwargs.get("location") == "00,"
+        ):
+            kwargs["location"] = "*"
+        try:
+            with self._download_limit(provider):
+                return self._client(provider).get_waveforms(network=network, **kwargs)
+        except (FDSNException, ConnectionError):
+            if provider == "EARTHSCOPE":
+                raise
+            return self._client("EARTHSCOPE").get_waveforms(network=network, **kwargs)
+
+    def _download_limit(self, provider):
+        return self._scedc_downloads if provider == SCEDC_FDSN_URL else nullcontext()
 
     def get_waveforms_bulk(self, requests):
         by_provider = {}
-        for request in requests:
-            by_provider.setdefault(self._provider(request[0]), []).append(request)
+        for net, sta, location, channel, start, end in requests:
+            provider = self._waveform_provider(net, start)
+            if provider in (GEONET_FDSN_URL, GEONET_NRT_URL) and location == "00,--":
+                location = "*"
+            # SCEDC accepts the location codes individually in POST lines.
+            locations = (
+                location.split(",") if provider == SCEDC_FDSN_URL else [location]
+            )
+            by_provider.setdefault(provider, []).extend(
+                (net, sta, loc, channel, start, end) for loc in locations
+            )
 
         stream = Stream()
         for provider, batch in by_provider.items():
             try:
-                stream += self._client(provider).get_waveforms_bulk(batch)
-            except FDSNNoDataException:
-                continue
+                with self._download_limit(provider):
+                    stream += self._client(provider).get_waveforms_bulk(batch)
+            except (FDSNException, ConnectionError) as error:
+                if provider == "EARTHSCOPE":
+                    if isinstance(error, FDSNNoDataException):
+                        continue
+                    raise
+                try:
+                    stream += self._client("EARTHSCOPE").get_waveforms_bulk(batch)
+                except FDSNNoDataException:
+                    if not isinstance(error, FDSNNoDataException):
+                        raise error
         return stream
 
 
-def initialize_client(client_name):
+def initialize_client(client_name, *, timeout=120):
     exceptions_to_catch = (UnicodeDecodeError,)
     max_retries = 5
 
@@ -108,7 +216,7 @@ def initialize_client(client_name):
             if client_name in ["eida-routing", "iris-federator"]:
                 return RoutingClient(client_name)
             else:
-                return Client(client_name)
+                return Client(client_name, timeout=timeout)
         except exceptions_to_catch as e:
             logger.debug(f"Error initializing client: {e.__class__.__name__}")
             if retry_count == max_retries - 1:

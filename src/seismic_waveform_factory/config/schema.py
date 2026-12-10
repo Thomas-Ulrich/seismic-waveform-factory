@@ -67,8 +67,8 @@ CONFIG_SCHEMA = {
                 "default": "earthscope",
                 "type": str,
                 "doc": (
-                    "ObsPy FDSN client name, or auto to use NCEDC for BK and NC "
-                    "and EarthScope for other networks"
+                    "ObsPy FDSN client name, or auto for regional FDSN archives "
+                    "with EarthScope as the default"
                 ),
             },
             "line_colors": {
