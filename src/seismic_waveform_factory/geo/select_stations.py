@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+import logging
 import os
 import random
 from copy import deepcopy
@@ -31,8 +32,12 @@ from seismic_waveform_factory.waveform.retrieve import (
     filter_channels_by_availability,
     get_station_data,
     initialize_client,
+    print_station_summary,
+    retrieval_progress,
     retrieve_waveforms,
 )
+
+logger = logging.getLogger(__name__)
 
 np.random.seed(42)
 random.seed(42)
@@ -96,7 +101,7 @@ def generate_geopanda_dataframe(df_stations, event, fault_info=None, projection=
     if projection and fault_info:
         tree = spatial.KDTree(fault_info["fault_slip_coords"] / 1e3)
     elif projection:
-        print("Using hypocenter to compute distance in km")
+        logger.debug("Using hypocenter to compute distance in km")
         x1, y1 = transformer.transform(event["lon"], event["lat"])
         hypo_coords = np.array([x1, y1, -event["hypo_depth_in_km"]]) / 1e3
     else:
@@ -148,7 +153,7 @@ def select_stations_maximizing_distance(
 ):
     """Select stations maximizing distance diversity until reaching nstations."""
     if selected_stations.empty:
-        print("selected_stations is empty; selecting one station at random.")
+        logger.debug("selected_stations is empty; selecting one station at random.")
         selected_stations = available_stations.sample(1)
         available_stations = available_stations.drop(selected_stations.index)
 
@@ -170,8 +175,8 @@ def select_stations_maximizing_distance(
         available_stations = available_stations.drop(furthest_idx)
 
     if available_stations.empty and len(selected_stations) < nstations:
-        print("GeoDataFrame is empty;")
-        print(f"{nstations - len(selected_stations)} stations missing.")
+        logger.debug("GeoDataFrame is empty;")
+        logger.debug(f"{nstations - len(selected_stations)} stations missing.")
 
     return selected_stations.sort_index(), available_stations.sort_index()
 
@@ -224,11 +229,11 @@ def select_teleseismic_stations_aiming_for_azimuthal_coverage(
         for _, group in panel_groups:
             selected_stations_list.append(group.sample(n=1))
 
-        selected_ids = pd.concat(selected_stations_list)["station"].tolist()
+        selected_ids = pd.concat(selected_stations_list)["code"]
         remaining_needed = nstations - len(selected_ids)
 
         if remaining_needed > 0:
-            remaining_stations = df[~df["station"].isin(selected_ids)]
+            remaining_stations = df[~df["code"].isin(selected_ids)]
             selected_stations_list.append(
                 remaining_stations.sample(n=remaining_needed, replace=False)
             )
@@ -237,7 +242,7 @@ def select_teleseismic_stations_aiming_for_azimuthal_coverage(
     df_selected = pd.merge(
         selected_stations_at_start, selected_stations_df, how="outer"
     )
-    df_remaining = df[~df["station"].isin(df_selected["station"])]
+    df_remaining = df[~df["code"].isin(df_selected["code"])]
 
     return df_selected.reset_index(drop=True), df_remaining.reset_index(drop=True)
 
@@ -283,7 +288,7 @@ def load_or_create_inventory(
         inventory = read_inventory(fn_inventory)
     else:
         if channel != "*":
-            print(f"filtering channels, channel = {channel}")
+            logger.debug(f"filtering channels, channel = {channel}")
         starttime = event["onset"] - t_before
         endtime = event["onset"] + t_after
         kargs = {}
@@ -297,13 +302,13 @@ def load_or_create_inventory(
             kargs["longitude"] = event["lon"]
             if r1 >= 30:
                 kargs["network"] = "IU,II,GE,G"
-                print(
+                logger.debug(
                     f"Warning: using only networks {kargs['network']} for teleseismic"
                 )
 
         if client_name in ["NCEDC"]:
             level = "station"
-            print(
+            logger.debug(
                 f"{client_name} won't return channel information for multiple station\
             using level = {level}"
             )
@@ -314,15 +319,15 @@ def load_or_create_inventory(
         kargs["endtime"] = endtime
         kargs["level"] = level
         kargs["channel"] = channel
-        if "includeavailability" in client.services.get("station", {}):
+        if "includeavailability" in getattr(client, "services", {}).get("station", {}):
             kargs["includeavailability"] = True
 
-        print("running client.get_stations with:")
-        print(kargs)
+        logger.debug("running client.get_stations with:")
+        logger.debug(kargs)
         inventory = client.get_stations(
             **kargs,
         )
-        print("done running client.get_stations")
+        logger.debug("done running client.get_stations")
 
         if level == "channel":
             inventory = filter_channels_by_availability(inventory, starttime, endtime)
@@ -346,6 +351,30 @@ def compute_min_max_coords(fault_info):
     return (min(xs), max(xs)), (min(ys), max(ys))
 
 
+def _p_wave_snr(stream, arrival):
+    """Measure the standard-deviation ratio around a predicted P arrival."""
+    noise_start, noise_end = arrival - 105, arrival - 5
+    signal_start, signal_end = arrival + 5, arrival + 105
+    ratios = []
+    for trace in stream.select(component="Z"):
+        if trace.stats.starttime > noise_start or trace.stats.endtime < signal_end:
+            continue
+        if np.ma.is_masked(trace.data) or not np.all(np.isfinite(trace.data)):
+            continue
+        upper_frequency = min(0.5, 0.45 * trace.stats.sampling_rate)
+        if upper_frequency <= 0.01:
+            continue
+        filtered = trace.copy().detrend("linear")
+        filtered.filter(
+            "bandpass", freqmin=0.01, freqmax=upper_frequency, zerophase=True
+        )
+        noise = filtered.slice(noise_start, noise_end).data.std()
+        signal = filtered.slice(signal_start, signal_end).data.std()
+        if np.isfinite(noise) and np.isfinite(signal) and noise > 0:
+            ratios.append(signal / noise)
+    return max(ratios, default=None)
+
+
 def select_stations(
     config_file,
     number_stations,
@@ -355,6 +384,8 @@ def select_stations(
     store_format,
     azimuthal,
     station_kind,
+    *,
+    min_p_snr=None,
 ):
     cfg = ConfigLoader(config_file, CONFIG_SCHEMA)
 
@@ -373,7 +404,16 @@ def select_stations(
             is_teleseismic = config_scale["global"]
     else:
         is_teleseismic = station_kind == "global"
-    print(f"station_kind: {station_kind}, is_teleseismic {is_teleseismic}")
+    logger.debug(f"station_kind: {station_kind}, is_teleseismic {is_teleseismic}")
+
+    if min_p_snr is not None:
+        if not is_teleseismic or not np.isfinite(min_p_snr) or min_p_snr <= 0:
+            raise ValueError(
+                "min_p_snr must be positive and used with teleseismic selection"
+            )
+        from obspy.taup import TauPyModel
+
+        travel_time_model = TauPyModel(model="ak135")
 
     key = "global" if is_teleseismic else "regional"
 
@@ -429,10 +469,10 @@ def select_stations(
                 db = instaseis.open_db(db_name)
                 signal_length = max(signal_length, db.info.length)
         except (ImportError, ModuleNotFoundError) as e:
-            print(f"instaseis not available: {e}")
+            logger.debug(f"instaseis not available: {e}")
             signal_length = 3600.0
         except (OSError, IOError, ValueError) as e:
-            print(f"Could not open Instaseis DB: {e}")
+            logger.debug(f"Could not open Instaseis DB: {e}")
             signal_length = 3600.0
 
         spatial_range["radius"] = [30.0, 90.0]
@@ -466,7 +506,7 @@ def select_stations(
             path_observations,
             spatial_range,
             t_before,
-            t_before,
+            t_after,
             channel,
         )
         inventory = remove_synthetics_from_inventory(inventory)
@@ -474,10 +514,12 @@ def select_stations(
         new_inventory = Inventory(networks=filtered_networks, source=inventory.source)
         all_stations = new_inventory.get_contents()["stations"]
         if len(all_stations) > (number_stations):
-            print("remove AM network")
+            logger.debug("remove AM network")
             inventory = new_inventory
         else:
-            print("did not remove AM network, else too no enough stations remaining")
+            logger.debug(
+                "did not remove AM network, else too no enough stations remaining"
+            )
 
         station_df = generate_station_df(inventory)
 
@@ -489,8 +531,8 @@ def select_stations(
     available_stations = generate_geopanda_dataframe(
         station_df, event, fault_info, projection
     )
-    print("available_stations:")
-    print(available_stations)
+    logger.debug("available_stations:")
+    logger.debug(available_stations)
 
     if projection:
         # 60 closest stations are written for seissol output
@@ -510,11 +552,15 @@ def select_stations(
             with open(fname, "w") as fid:
                 for i in range(k):
                     fid.write(f"{x1[i]} {y1[i]} 0\n")
-            print(f"done writing {fname}")
+            logger.debug(f"done writing {fname}")
 
         available_stations = available_stations[
             available_stations["distance_km"] >= 0
         ].reset_index(drop=True)
+
+    if azimuthal:
+        available_stations = add_distance_backazimuth_to_df(available_stations, event)
+        available_stations = available_stations.drop(columns=["geometry"])
 
     # + 10 because we expect some station with no data
     if len(available_stations) > (number_stations + 10) and not is_teleseismic:
@@ -525,140 +571,199 @@ def select_stations(
         )
         other_available_stations = available_stations[~mask]
         available_stations = available_stations[mask]
-        print(f"available ({number_stations + 10} closest, that is up to {dmax} km):")
+        logger.debug(
+            f"available ({number_stations + 10} closest, that is up to {dmax} km):"
+        )
     else:
         other_available_stations = gpd.GeoDataFrame()
-        print("available (no restrictions):")
+        logger.debug("available (no restrictions):")
 
-    if azimuthal:
-        available_stations = add_distance_backazimuth_to_df(available_stations, event)
-        available_stations = available_stations.drop(columns=["geometry"])
-
-    print(available_stations)
-    # required if not enough stations in the inventory
-    number_stations = min(number_stations, len(available_stations))
-    # initialize empty df
+    logger.debug(available_stations)
     selected_stations = pd.DataFrame(columns=available_stations.columns)
+    station_failures = {}
+    closest_stations = min(closest_stations, number_stations)
 
-    iteration = 0
-    while len(selected_stations) < number_stations:
-        iteration += 1
-        print(f"iteration {iteration}")
-        if iteration > 30:
-            raise ("reaching iteration 30, probably something went wrong")
-
-        previous_selected = selected_stations.copy()
-
-        # If we have "closest_stations" constraint, ensure it's at least number_stations
-        if closest_stations and number_stations < closest_stations:
-            print("closest_stations <= number_stations")
-            closest_stations = number_stations
-
-        # 1 Select new candidate stations
-        if len(selected_stations) < closest_stations:
-            print("selecting nearest stations")
-            selected_stations, available_stations = select_closest_stations(
-                available_stations, selected_stations, closest_stations
-            )
-
-        elif azimuthal:
-            print("selecting stations aiming for azimuthal and distance coverage")
-            (
-                selected_stations,
-                available_stations,
-            ) = select_teleseismic_stations_aiming_for_azimuthal_coverage(
-                available_stations, selected_stations, number_stations
-            )
-        else:
-            print("selecting stations maximizing distance")
-            selected_stations, available_stations = select_stations_maximizing_distance(
-                available_stations, selected_stations, number_stations
-            )
-
-        # 2 Determine newly added stations
-        new_rows = selected_stations[
-            ~selected_stations["code"].isin(previous_selected["code"])
-        ]
-        print("Added stations:\n", new_rows)
-
-        # 3 Retrieve data
-        net_sta_dict = compute_dict_network_station(new_rows)
-        network_station = [
-            f"{net}.{sta}" for net, stas in net_sta_dict.items() for sta in stas
-        ]
-
-        retrieved_waveforms = retrieve_waveforms(
-            network_station,
-            client_name,
-            kind_vd,
-            path_observations,
-            starttime,
-            endtime,
-            processed_data=processed_data,
-            output_format=store_format,
-            channel=channel,
-            is_regional=not is_teleseismic,
+    checked_stations = set()
+    retrieved_count = 0
+    phase = "selecting candidates"
+    with retrieval_progress(
+        lambda: (
+            f"{station_kind.capitalize()} selection: "
+            f"{retrieved_count}/{number_stations} stations retrieved, "
+            f"{len(checked_stations)} candidates checked. Currently {phase}"
         )
-
-        retrieved_codes = list(retrieved_waveforms.keys())
-        retrieved_rows = selected_stations[
-            selected_stations["code"].isin(retrieved_codes)
-        ]
-
-        # 4 Keep only retrieved rows
-        selected_stations = pd.concat(
-            [previous_selected, retrieved_rows], ignore_index=True
-        )
-        print("Current selected stations:\n", selected_stations)
-
-        # 5 If we run out of available stations, merge with "other" pool
-        remaining_needed = number_stations - len(selected_stations)
-        if (
-            not other_available_stations.empty
-            and len(available_stations) < remaining_needed
-        ):
-            print("Adding other available stations")
-            available_stations = gpd.GeoDataFrame(
-                pd.concat(
-                    [available_stations, other_available_stations], ignore_index=True
+    ):
+        while len(selected_stations) < number_stations:
+            phase = "selecting candidates"
+            remaining_needed = number_stations - len(selected_stations)
+            if (
+                not other_available_stations.empty
+                and len(available_stations) < remaining_needed
+            ):
+                available_stations = gpd.GeoDataFrame(
+                    pd.concat(
+                        [available_stations, other_available_stations],
+                        ignore_index=True,
+                    )
                 )
-            )
-            other_available_stations = gpd.GeoDataFrame()
+                other_available_stations = gpd.GeoDataFrame()
 
-        # 6 Adjust number_stations in case available list shrinks
-        number_stations = min(
-            number_stations, len(selected_stations) + len(available_stations)
-        )
+            if available_stations.empty:
+                break
 
-        # 7 top if enough stations are selected
-        if len(selected_stations) >= number_stations:
-            print("Done selecting stations")
-            print(selected_stations)
-            break
-
-    # Waveform cache hits bypass metadata retrieval. Ensure responses are
-    # cached for every selected station before updating the configuration.
-    for network, stations in compute_dict_network_station(selected_stations).items():
-        inventory = get_station_data(
-            client,
-            network,
-            stations,
-            "*",
-            "response",
-            starttime,
-            endtime,
-            path_observations,
-            network_wise=False,
-        )
-        cached_codes = {f"{net.code}.{sta.code}" for net in inventory for sta in net}
-        missing = sorted({f"{network}.{sta}" for sta in stations} - cached_codes)
-        if missing:
-            raise RuntimeError(
-                "Could not cache response metadata for selected stations: "
-                + ", ".join(missing)
+            previous_selected = selected_stations.copy()
+            remaining_candidates = len(available_stations)
+            batch_target = min(
+                number_stations, len(selected_stations) + remaining_candidates
             )
 
-    generate_station_map(selected_stations, cfg, is_teleseismic)
+            # 1 Select new candidate stations
+            if len(selected_stations) < closest_stations:
+                logger.debug("selecting nearest stations")
+                selected_stations, available_stations = select_closest_stations(
+                    available_stations,
+                    selected_stations,
+                    closest_stations - len(selected_stations),
+                )
+
+            elif azimuthal:
+                logger.debug(
+                    "selecting stations aiming for azimuthal and distance coverage"
+                )
+                (
+                    selected_stations,
+                    available_stations,
+                ) = select_teleseismic_stations_aiming_for_azimuthal_coverage(
+                    available_stations, selected_stations, batch_target
+                )
+            else:
+                logger.debug("selecting stations maximizing distance")
+                (
+                    selected_stations,
+                    available_stations,
+                ) = select_stations_maximizing_distance(
+                    available_stations, selected_stations, batch_target
+                )
+
+            if len(available_stations) >= remaining_candidates:
+                raise RuntimeError("Station selection did not consume any candidates.")
+
+            # 2 Determine newly added stations
+            new_rows = selected_stations[
+                ~selected_stations["code"].isin(previous_selected["code"])
+            ]
+            logger.debug("Added stations:\n%s", new_rows)
+
+            # 3 Retrieve data
+            net_sta_dict = compute_dict_network_station(new_rows)
+            network_station = [
+                f"{net}.{sta}" for net, stas in net_sta_dict.items() for sta in stas
+            ]
+
+            phase = f"fetching response metadata for {len(network_station)} candidates"
+            responses = Inventory()
+            for network, stations in net_sta_dict.items():
+                responses.extend(
+                    get_station_data(
+                        client,
+                        network,
+                        stations,
+                        channel,
+                        "response",
+                        starttime,
+                        endtime,
+                        path_observations,
+                        fallback_to_individual=True,
+                    )
+                )
+
+            phase = f"retrieving waveforms for {len(network_station)} candidates"
+            retrieved_waveforms = retrieve_waveforms(
+                network_station,
+                client_name,
+                kind_vd,
+                path_observations,
+                starttime,
+                endtime,
+                processed_data=processed_data,
+                output_format=store_format,
+                parallel=True,
+                channel=channel,
+                is_regional=not is_teleseismic,
+                client=client,
+                response_inventory=responses,
+                bulk=True,
+                station_failures=station_failures,
+                show_progress=False,
+            )
+
+            if min_p_snr is not None:
+                phase = "checking P-wave signal-to-noise ratios"
+                for row in new_rows.itertuples(index=False):
+                    stream = retrieved_waveforms.get(row.code)
+                    if stream is None:
+                        continue
+                    arrivals = travel_time_model.get_travel_times(
+                        source_depth_in_km=event["depth_in_km"],
+                        distance_in_degree=row.distance,
+                        phase_list=["P", "p"],
+                    )
+                    if not arrivals:
+                        station_failures[row.code] = "no predicted P arrival"
+                    else:
+                        snr = _p_wave_snr(stream, event["onset"] + arrivals[0].time)
+                        if snr is None:
+                            station_failures[row.code] = "P-wave SNR unavailable"
+                        elif snr < min_p_snr:
+                            station_failures[
+                                row.code
+                            ] = f"P-wave SNR {snr:.2f} below {min_p_snr:g}"
+                        else:
+                            continue
+                    del retrieved_waveforms[row.code]
+
+            retrieved_codes = list(retrieved_waveforms.keys())
+            retrieved_rows = selected_stations[
+                selected_stations["code"].isin(retrieved_codes)
+            ]
+
+            # 4 Keep only retrieved rows
+            selected_stations = pd.concat(
+                [previous_selected, retrieved_rows], ignore_index=True
+            )
+            checked_stations.update(network_station)
+            retrieved_count = len(selected_stations)
+            logger.debug("Current selected stations:\n%s", selected_stations)
+
+        # Waveform cache hits bypass metadata retrieval. Ensure responses are
+        # cached for every selected station before updating the configuration.
+        phase = "checking response metadata for selected stations"
+        for network, stations in compute_dict_network_station(
+            selected_stations
+        ).items():
+            inventory = get_station_data(
+                client,
+                network,
+                stations,
+                "*",
+                "response",
+                starttime,
+                endtime,
+                path_observations,
+                fallback_to_individual=True,
+            )
+            cached_codes = {
+                f"{net.code}.{sta.code}" for net in inventory for sta in net
+            }
+            missing = sorted({f"{network}.{sta}" for sta in stations} - cached_codes)
+            if missing:
+                raise RuntimeError(
+                    "Could not cache response metadata for selected stations: "
+                    + ", ".join(missing)
+                )
+
+    if not selected_stations.empty:
+        generate_station_map(selected_stations, cfg, is_teleseismic)
 
     dict_teleseismic = {
         syn["name"]: (syn["type"] == "instaseis") for syn in cfg["synthetics"]
@@ -671,23 +776,29 @@ def select_stations(
         if is_teleseismic == global_sta:
             if len(wf_plot["stations"]) == 0:
                 wf_plot["stations"] = list(selected_stations["code"])
-                print(
+                logger.debug(
                     f"updating stations in waveform_plots{i_plot} ({wf_plot['type']})"
                 )
                 need_update = True
             else:
-                print(
+                logger.debug(
                     (
                         f"not updating stations in waveform_plots{i_plot}, because ",
                         f"the station field is already filled: ({wf_plot['stations']})",
                     )
                 )
-                print("please manually add:")
+                logger.debug("please manually add:")
                 station_codes = ", ".join(selected_stations["code"])
-                print(f"stations = [{station_codes}]")
+                logger.debug(f"stations = [{station_codes}]")
 
     if need_update:
         yaml_dump(cfg.config, config_file)
+
+    print_station_summary(
+        selected_stations["code"],
+        station_failures,
+        heading=f"{station_kind.capitalize()} station selection",
+    )
 
 
 def main(args):
@@ -700,4 +811,5 @@ def main(args):
         args.store_format,
         args.azimuthal,
         args.station_kind,
+        min_p_snr=args.min_p_snr,
     )
